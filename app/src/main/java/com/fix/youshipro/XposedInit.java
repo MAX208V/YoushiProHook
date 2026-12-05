@@ -6,19 +6,18 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 有诗 PRO 会员解锁 - 深度探测版 v2
+ * 有诗 PRO 会员解锁 - v3 精准探测+尝试解锁版
  *
- * 新增：
- * 1. hook MemberActivity 生命周期；
- * 2. hook 所有 tech.caicheng.youshi 包下类的所有方法，
- *    打印方法名、参数、返回值；
- * 3. 重点标注返回值是 boolean 的方法（可能是会员判定）。
+ * 目标：
+ * 1. 深度 hook 用户数据对象（x5.b 类型），打印字段和方法；
+ * 2. 尝试把可疑的会员判定 boolean 方法改成返回 true；
+ * 3. 观察会员页面是否变化。
  */
 public class XposedInit implements IXposedHookLoadPackage {
 
@@ -26,122 +25,129 @@ public class XposedInit implements IXposedHookLoadPackage {
     private static final String TARGET_PKG = "tech.caicheng.youshi";
     private static final String PKG_PREFIX = "tech.caicheng.youshi";
 
-    // 已 hook 过的类，避免重复 hook
     private static final Set<String> hookedClasses = new HashSet<>();
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
 
-        XposedBridge.log(TAG + ": v2 hooked package " + lpparam.packageName);
-        Log.i(TAG, "v2 hooked package " + lpparam.packageName);
+        XposedBridge.log(TAG + ": v3 hooked " + lpparam.packageName);
+        Log.i(TAG, "v3 hooked " + lpparam.packageName);
 
-        hookLoadClassDeep(lpparam);
+        hookLoadClass(lpparam);
     }
 
-    private void hookLoadClassDeep(XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            XposedBridge.hookAllMethods(
-                    ClassLoader.class,
-                    "loadClass",
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                            if (param.args == null || param.args.length == 0) return;
-                            String className = (String) param.args[0];
-                            if (className == null) return;
+    private void hookLoadClass(XC_LoadPackage.LoadPackageParam lpparam) {
+        XposedBridge.hookAllMethods(
+                ClassLoader.class,
+                "loadClass",
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        if (param.args == null || param.args.length == 0) return;
+                        String className = (String) param.args[0];
+                        if (className == null || !className.startsWith(PKG_PREFIX)) return;
 
-                            // 只处理业务包下的类
-                            if (!className.startsWith(PKG_PREFIX)) return;
-
-                            // 打印类加载
-                            Log.i(TAG, "LOAD: " + className);
-
-                            // 拿到 Class 对象并 hook 其所有方法
-                            Class<?> clazz = (Class<?>) param.getResult();
-                            if (clazz != null) {
-                                hookAllMethodsOfClass(clazz, className);
-                            }
+                        Class<?> clazz = (Class<?>) param.getResult();
+                        if (clazz != null) {
+                            tryHookClass(clazz, className);
                         }
                     }
-            );
-        } catch (Throwable t) {
-            Log.e(TAG, "hookLoadClassDeep failed", t);
-        }
+                }
+        );
     }
 
-    private void hookAllMethodsOfClass(Class<?> clazz, String className) {
-        // 避免重复 hook
+    private void tryHookClass(Class<?> clazz, String className) {
         if (hookedClasses.contains(className)) return;
         hookedClasses.add(className);
 
-        try {
-            // hook 该类的所有声明方法
-            Method[] methods = clazz.getDeclaredMethods();
-            for (Method method : methods) {
-                try {
-                    hookMethod(method, className);
-                } catch (Throwable t) {
-                    // 单个方法 hook 失败不影响其他方法
-                }
-            }
+        // 1. 打印类的字段信息（找 vip/member 相关字段）
+        dumpFields(clazz, className);
 
-            // hook 构造函数
+        // 2. hook 所有方法
+        Method[] methods = clazz.getDeclaredMethods();
+        for (Method method : methods) {
             try {
-                java.lang.reflect.Constructor<?>[] constructors = clazz.getDeclaredConstructors();
-                for (java.lang.reflect.Constructor<?> ctor : constructors) {
-                    try {
-                        XposedBridge.hookMethod(ctor, new XC_MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                                Log.i(TAG, "CTOR: " + className + " new instance created");
-                            }
-                        });
-                    } catch (Throwable ignored) {}
-                }
+                hookMethod(method, className, clazz);
             } catch (Throwable ignored) {}
-
-        } catch (Throwable t) {
-            Log.e(TAG, "hookAllMethodsOfClass failed for " + className, t);
         }
     }
 
-    private void hookMethod(Method method, String className) {
-        String methodName = method.getName();
-        Class<?> returnType = method.getReturnType();
+    private void dumpFields(Class<?> clazz, String className) {
+        try {
+            Field[] fields = clazz.getDeclaredFields();
+            if (fields.length == 0) return;
 
-        XposedBridge.hookMethod(method, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                // 打印参数（对会员判定可能有用的入参）
-                if (param.args != null && param.args.length > 0) {
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("CALL: ").append(className).append(".").append(methodName).append("(");
-                    for (int i = 0; i < param.args.length; i++) {
-                        if (i > 0) sb.append(", ");
-                        Object arg = param.args[i];
-                        if (arg == null) {
-                            sb.append("null");
-                        } else {
-                            sb.append(arg.getClass().getSimpleName()).append("=").append(arg.toString());
-                        }
-                    }
-                    sb.append(")");
-                    Log.i(TAG, sb.toString());
+            StringBuilder sb = new StringBuilder();
+            sb.append("FIELDS [").append(className).append("]:\n");
+            boolean hasInteresting = false;
+
+            for (Field f : fields) {
+                String fn = f.getName().toLowerCase();
+                String type = f.getType().getSimpleName();
+
+                // 关注 vip/member/user/expire/time/type/status/level 相关字段
+                if (fn.contains("vip") || fn.contains("member") || fn.contains("pro") ||
+                    fn.contains("expire") || fn.contains("time") || fn.contains("type") ||
+                    fn.contains("status") || fn.contains("level") || fn.contains("user") ||
+                    fn.contains("login") || fn.contains("token")) {
+                    sb.append("  ").append(type).append(" ").append(f.getName()).append("\n");
+                    hasInteresting = true;
                 }
             }
 
+            if (hasInteresting) {
+                Log.i(TAG, sb.toString());
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "dumpFields failed for " + className, t);
+        }
+    }
+
+    private void hookMethod(Method method, String className, Class<?> clazz) {
+        String methodName = method.getName();
+        Class<?> returnType = method.getReturnType();
+
+        // 重点 hook boolean 返回方法，尝试改成 true
+        boolean isBooleanReturn = returnType == boolean.class || returnType == Boolean.class;
+
+        XposedBridge.hookMethod(method, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Object result = param.getResult();
-                String resultStr = (result == null) ? "null" : result.toString();
 
-                // 重点标注 boolean 返回值（会员判定通常是 boolean）
-                boolean isBooleanReturn = returnType == boolean.class || returnType == Boolean.class;
+                // 尝试解锁：把可疑的 boolean false 改成 true
+                if (isBooleanReturn && result != null && result.equals(false)) {
+                    // 只改会员/用户相关类的判定方法
+                    if (isMemberOrUserClass(className)) {
+                        Log.i(TAG, "UNLOCK: " + className + "." + methodName + "() false -> true");
+                        param.setResult(true);
+                        return;
+                    }
+                }
+
+                String resultStr = (result == null) ? "null" : result.toString();
                 String marker = isBooleanReturn ? " <<< BOOLEAN" : "";
 
-                Log.i(TAG, "RET: " + className + "." + methodName + "() -> " + resultStr + marker);
+                // 只打印会员相关类的方法
+                if (isMemberOrUserClass(className)) {
+                    Log.i(TAG, "RET: " + className + "." + methodName + "() -> " + resultStr + marker);
+                }
             }
         });
+    }
+
+    private boolean isMemberOrUserClass(String className) {
+        String lower = className.toLowerCase();
+        return lower.contains("member") ||
+               lower.contains("user") ||
+               lower.contains("vip") ||
+               lower.contains("account") ||
+               lower.contains("main") ||      // MainActivity 里有 X() false
+               lower.contains("x5") ||        // x5.b 用户数据对象
+               lower.contains("model") ||
+               lower.contains("bean") ||
+               lower.contains("entity") ||
+               lower.contains("data");
     }
 }
