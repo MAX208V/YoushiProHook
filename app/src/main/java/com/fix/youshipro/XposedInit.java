@@ -12,12 +12,10 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 有诗 PRO 会员解锁 - v3 精准探测+尝试解锁版
+ * 有诗 PRO 会员解锁 - v4 核心数据对象探测版
  *
- * 目标：
- * 1. 深度 hook 用户数据对象（x5.b 类型），打印字段和方法；
- * 2. 尝试把可疑的会员判定 boolean 方法改成返回 true；
- * 3. 观察会员页面是否变化。
+ * 目标：直接 hook x5.b / v9.e0 / v9.f0 等核心数据类，
+ * 打印字段值和方法返回值，找到真正的会员判定链。
  */
 public class XposedInit implements IXposedHookLoadPackage {
 
@@ -31,8 +29,8 @@ public class XposedInit implements IXposedHookLoadPackage {
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
 
-        XposedBridge.log(TAG + ": v3 hooked " + lpparam.packageName);
-        Log.i(TAG, "v3 hooked " + lpparam.packageName);
+        XposedBridge.log(TAG + ": v4 hooked " + lpparam.packageName);
+        Log.i(TAG, "v4 hooked " + lpparam.packageName);
 
         hookLoadClass(lpparam);
     }
@@ -46,108 +44,130 @@ public class XposedInit implements IXposedHookLoadPackage {
                     protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                         if (param.args == null || param.args.length == 0) return;
                         String className = (String) param.args[0];
-                        if (className == null || !className.startsWith(PKG_PREFIX)) return;
+                        if (className == null) return;
 
                         Class<?> clazz = (Class<?>) param.getResult();
-                        if (clazz != null) {
-                            tryHookClass(clazz, className);
+                        if (clazz == null) return;
+
+                        // 只 hook 核心类
+                        if (isCoreClass(className)) {
+                            tryHookCoreClass(clazz, className);
                         }
                     }
                 }
         );
     }
 
-    private void tryHookClass(Class<?> clazz, String className) {
+    private boolean isCoreClass(String className) {
+        // x5.b - MainActivity.d0() 返回的用户数据对象
+        // v9.e0 - MemberActivity.Y() 返回的会员页面数据源
+        // v9.f0 - MainActivity.c0() 返回的全局数据
+        // q9.e - MainActivity.i0() 返回的对象
+        return className.equals("x5.b") ||
+               className.equals("v9.e0") ||
+               className.equals("v9.f0") ||
+               className.equals("q9.e") ||
+               className.startsWith("x5.") ||
+               className.startsWith("v9.") ||
+               className.startsWith("q9.");
+    }
+
+    private void tryHookCoreClass(Class<?> clazz, String className) {
         if (hookedClasses.contains(className)) return;
         hookedClasses.add(className);
 
-        // 1. 打印类的字段信息（找 vip/member 相关字段）
-        dumpFields(clazz, className);
+        Log.i(TAG, "=== CORE CLASS: " + className + " ===");
 
-        // 2. hook 所有方法
+        // 打印所有字段
+        dumpAllFields(clazz, className);
+
+        // hook 所有方法
         Method[] methods = clazz.getDeclaredMethods();
         for (Method method : methods) {
             try {
-                hookMethod(method, className, clazz);
+                hookMethod(method, className);
             } catch (Throwable ignored) {}
         }
+
+        // hook 构造函数，打印实例字段值
+        try {
+            java.lang.reflect.Constructor<?>[] ctors = clazz.getDeclaredConstructors();
+            for (java.lang.reflect.Constructor<?> ctor : ctors) {
+                XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        Log.i(TAG, "NEW INSTANCE: " + className);
+                        dumpInstanceFields(param.thisObject, className);
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
     }
 
-    private void dumpFields(Class<?> clazz, String className) {
+    private void dumpAllFields(Class<?> clazz, String className) {
         try {
             Field[] fields = clazz.getDeclaredFields();
-            if (fields.length == 0) return;
+            if (fields.length == 0) {
+                Log.i(TAG, "  (no fields)");
+                return;
+            }
 
             StringBuilder sb = new StringBuilder();
             sb.append("FIELDS [").append(className).append("]:\n");
-            boolean hasInteresting = false;
-
             for (Field f : fields) {
-                String fn = f.getName().toLowerCase();
-                String type = f.getType().getSimpleName();
-
-                // 关注 vip/member/user/expire/time/type/status/level 相关字段
-                if (fn.contains("vip") || fn.contains("member") || fn.contains("pro") ||
-                    fn.contains("expire") || fn.contains("time") || fn.contains("type") ||
-                    fn.contains("status") || fn.contains("level") || fn.contains("user") ||
-                    fn.contains("login") || fn.contains("token")) {
-                    sb.append("  ").append(type).append(" ").append(f.getName()).append("\n");
-                    hasInteresting = true;
-                }
+                f.setAccessible(true);
+                sb.append("  ").append(f.getType().getSimpleName())
+                  .append(" ").append(f.getName()).append("\n");
             }
-
-            if (hasInteresting) {
-                Log.i(TAG, sb.toString());
-            }
+            Log.i(TAG, sb.toString());
         } catch (Throwable t) {
-            Log.e(TAG, "dumpFields failed for " + className, t);
+            Log.e(TAG, "dumpAllFields failed", t);
         }
     }
 
-    private void hookMethod(Method method, String className, Class<?> clazz) {
+    private void dumpInstanceFields(Object obj, String className) {
+        if (obj == null) return;
+        try {
+            Class<?> clazz = obj.getClass();
+            Field[] fields = clazz.getDeclaredFields();
+            StringBuilder sb = new StringBuilder();
+            sb.append("INSTANCE FIELDS [").append(className).append("]:\n");
+            for (Field f : fields) {
+                f.setAccessible(true);
+                try {
+                    Object value = f.get(obj);
+                    String valStr = (value == null) ? "null" : value.toString();
+                    // 只打印前 200 字符，避免太长
+                    if (valStr.length() > 200) valStr = valStr.substring(0, 200) + "...";
+                    sb.append("  ").append(f.getName()).append(" = ").append(valStr).append("\n");
+                } catch (Throwable ignored) {}
+            }
+            Log.i(TAG, sb.toString());
+        } catch (Throwable t) {
+            Log.e(TAG, "dumpInstanceFields failed", t);
+        }
+    }
+
+    private void hookMethod(Method method, String className) {
         String methodName = method.getName();
         Class<?> returnType = method.getReturnType();
-
-        // 重点 hook boolean 返回方法，尝试改成 true
-        boolean isBooleanReturn = returnType == boolean.class || returnType == Boolean.class;
 
         XposedBridge.hookMethod(method, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Object result = param.getResult();
+                String resultStr = formatResult(result);
+                String marker = (returnType == boolean.class || returnType == Boolean.class) ? " <<< BOOLEAN" : "";
 
-                // 尝试解锁：把可疑的 boolean false 改成 true
-                if (isBooleanReturn && result != null && result.equals(false)) {
-                    // 只改会员/用户相关类的判定方法
-                    if (isMemberOrUserClass(className)) {
-                        Log.i(TAG, "UNLOCK: " + className + "." + methodName + "() false -> true");
-                        param.setResult(true);
-                        return;
-                    }
-                }
-
-                String resultStr = (result == null) ? "null" : result.toString();
-                String marker = isBooleanReturn ? " <<< BOOLEAN" : "";
-
-                // 只打印会员相关类的方法
-                if (isMemberOrUserClass(className)) {
-                    Log.i(TAG, "RET: " + className + "." + methodName + "() -> " + resultStr + marker);
-                }
+                Log.i(TAG, "RET: " + className + "." + methodName + "() -> " + resultStr + marker);
             }
         });
     }
 
-    private boolean isMemberOrUserClass(String className) {
-        String lower = className.toLowerCase();
-        return lower.contains("member") ||
-               lower.contains("user") ||
-               lower.contains("vip") ||
-               lower.contains("account") ||
-               lower.contains("main") ||      // MainActivity 里有 X() false
-               lower.contains("x5") ||        // x5.b 用户数据对象
-               lower.contains("model") ||
-               lower.contains("bean") ||
-               lower.contains("entity") ||
-               lower.contains("data");
+    private String formatResult(Object result) {
+        if (result == null) return "null";
+        String str = result.toString();
+        if (str.length() > 200) str = str.substring(0, 200) + "...";
+        return str;
     }
 }
