@@ -2,50 +2,92 @@ package com.fix.youshipro;
 
 import android.app.Application;
 import android.content.Context;
-import android.os.Handler;
-import android.os.Looper;
+import android.content.SharedPreferences;
 import android.util.Log;
 import android.widget.TextView;
-
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.FileReader;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.HashSet;
-import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+/**
+ * 有诗 PRO 会员解锁 - v9 正式解锁版
+ *
+ * 依据 v8 探测结论：
+ * 1. spUtils.xml 里有 <boolean name="is_member" value="false"/>，这是本地会员开关；
+ * 2. MemberActivity.a0() 根据会员状态渲染"开通会员，畅享特权"/"立即开通"。
+ *
+ * 本版动作：
+ * 1. 拦截所有 SharedPreferences.getBoolean("is_member") -> true；
+ * 2. 应用启动后把 spUtils 的 is_member 直接写成 true（commit 持久化）；
+ * 3. 记录会员相关文案变化。
+ */
 public class XposedInit implements IXposedHookLoadPackage {
 
     private static final String TAG = "YoushiProbe";
     private static final String TARGET_PKG = "tech.caicheng.youshi";
 
-    private static final Set<String> hookedClasses = new HashSet<>();
-    private static Context appContext = null;
-    private static boolean prefsDumped = false;
-
     private static final String[] KEYWORDS = {
-            "\u4f1a\u5458", "\u5f00\u901a", "\u7279\u6743", "\u5230\u671f", "\u7eed\u8d39",
-            "\u89e3\u9501", "PRO", "Pro", "VIP", "Vip", "vip"
+            "会员", "开通", "特权", "到期", "续费", "解锁", "PRO", "VIP", "vip"
     };
 
     @Override
-    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
+        Log.i(TAG, "v9 UNLOCK hooked " + lpparam.packageName);
 
-        Log.i(TAG, "v8 hooked " + lpparam.packageName);
-
-        hookTextView();
-        hookApplicationContext();
-        hookClassLoader(lpparam);
+        hookSpGetBoolean();
+        hookAppOnCreate();
+        hookTextViewLog();
     }
 
-    private void hookTextView() {
+    /* 1. 内存层拦截：任何 SP 读 is_member 一律 true */
+    private void hookSpGetBoolean() {
+        try {
+            Class<?> spImpl = Class.forName("android.app.SharedPreferencesImpl");
+            XposedBridge.hookAllMethods(spImpl, "getBoolean", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (param.args.length >= 1 && "is_member".equals(param.args[0])) {
+                        Object orig = param.getResult();
+                        if (!Boolean.TRUE.equals(orig)) {
+                            Log.i(TAG, "SP INTERCEPT: is_member " + orig + " -> true");
+                        }
+                        param.setResult(true);
+                    }
+                }
+            });
+            Log.i(TAG, "hookSpGetBoolean ok");
+        } catch (Throwable t) {
+            Log.e(TAG, "hookSpGetBoolean failed", t);
+        }
+    }
+
+    /* 2. 磁盘层修改：启动后把 spUtils 的 is_member 写成 true */
+    private void hookAppOnCreate() {
+        XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                try {
+                    Context ctx = (Context) param.thisObject;
+                    SharedPreferences sp = ctx.getSharedPreferences("spUtils", Context.MODE_PRIVATE);
+                    boolean cur = sp.getBoolean("is_member", false);
+                    if (!cur) {
+                        sp.edit().putBoolean("is_member", true).commit();
+                        Log.i(TAG, "SP WRITE: is_member false -> true (committed)");
+                    } else {
+                        Log.i(TAG, "SP CHECK: is_member already true");
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "SP WRITE failed", t);
+                }
+            }
+        });
+    }
+
+    /* 3. 观察界面文案 */
+    private void hookTextViewLog() {
         try {
             XposedBridge.hookAllMethods(TextView.class, "setText", new XC_MethodHook() {
                 @Override
@@ -54,167 +96,17 @@ public class XposedInit implements IXposedHookLoadPackage {
                         TextView tv = (TextView) param.thisObject;
                         CharSequence text = tv.getText();
                         if (text == null) return;
-
                         String s = text.toString();
-                        if (s.length() == 0 || s.length() > 200) return;
-
-                        boolean hit = false;
+                        if (s.isEmpty() || s.length() > 100) return;
                         for (String k : KEYWORDS) {
-                            if (s.contains(k)) { hit = true; break; }
+                            if (s.contains(k)) {
+                                Log.i(TAG, "TEXT: \"" + s + "\"");
+                                return;
+                            }
                         }
-                        if (!hit) return;
-
-                        Log.i(TAG, "TEXT: \"" + s + "\"  (id=" + idName(tv) + ")");
-                        logStack();
                     } catch (Throwable ignored) {}
                 }
             });
-        } catch (Throwable t) {
-            Log.e(TAG, "hookTextView failed", t);
-        }
-    }
-
-    private String idName(TextView tv) {
-        try {
-            int id = tv.getId();
-            if (id == -1) return "none";
-            return tv.getResources().getResourceEntryName(id);
-        } catch (Throwable t) {
-            return "?";
-        }
-    }
-
-    private void logStack() {
-        StackTraceElement[] st = new Throwable().getStackTrace();
-        StringBuilder sb = new StringBuilder("  STACK:\n");
-        int count = 0;
-        for (StackTraceElement e : st) {
-            String cn = e.getClassName();
-            if (cn.startsWith("android.") || cn.startsWith("java.") ||
-                cn.startsWith("de.robv.") || cn.startsWith("com.fix.")) continue;
-            sb.append("    at ").append(cn).append(".").append(e.getMethodName())
-              .append("(").append(e.getFileName()).append(":").append(e.getLineNumber()).append(")\n");
-            if (++count >= 12) break;
-        }
-        Log.i(TAG, sb.toString());
-    }
-
-    private void hookApplicationContext() {
-        try {
-            XposedBridge.hookAllMethods(Application.class, "attachBaseContext", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    appContext = (Context) param.thisObject;
-                }
-            });
-            XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    if (appContext == null) appContext = (Context) param.thisObject;
-                    scheduleDumpPrefs(500);
-                }
-            });
-        } catch (Throwable t) {
-            Log.e(TAG, "hookApplicationContext failed", t);
-        }
-    }
-
-    private void scheduleDumpPrefs(long delayMs) {
-        try {
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    dumpPrefs();
-                }
-            }, delayMs);
         } catch (Throwable ignored) {}
-    }
-
-    private void dumpPrefs() {
-        if (prefsDumped || appContext == null) return;
-        prefsDumped = true;
-        try {
-            File dir = new File(appContext.getFilesDir().getParentFile(), "shared_prefs");
-            File[] files = dir.listFiles();
-            if (files == null || files.length == 0) {
-                Log.i(TAG, "PREFS: (none)");
-                return;
-            }
-            for (File f : files) {
-                StringBuilder sb = new StringBuilder();
-                sb.append("PREFS FILE: ").append(f.getName()).append("\n");
-                BufferedReader br = null;
-                try {
-                    br = new BufferedReader(new FileReader(f));
-                    String line;
-                    int total = 0;
-                    while ((line = br.readLine()) != null && total < 6000) {
-                        sb.append(line).append("\n");
-                        total += line.length();
-                    }
-                } finally {
-                    if (br != null) br.close();
-                }
-                Log.i(TAG, sb.toString());
-            }
-        } catch (Throwable t) {
-            Log.e(TAG, "dumpPrefs failed", t);
-        }
-    }
-
-    private void hookClassLoader(XC_LoadPackage.LoadPackageParam lpparam) {
-        XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                if (param.args == null || param.args.length == 0) return;
-                String className = (String) param.args[0];
-                if (className == null) return;
-
-                Class<?> clazz = (Class<?>) param.getResult();
-                if (clazz == null) return;
-
-                if (className.contains("MemberActivity")) {
-                    scheduleDumpPrefs(1500);
-                }
-
-                if (className.startsWith("s8.") && !hookedClasses.contains(className)) {
-                    hookedClasses.add(className);
-                    dumpFields(clazz, className);
-                    for (Method m : clazz.getDeclaredMethods()) {
-                        try { hookNumericMethod(m, className, clazz); } catch (Throwable ignored) {}
-                    }
-                }
-            }
-        });
-    }
-
-    private void dumpFields(Class<?> clazz, String className) {
-        try {
-            Field[] fields = clazz.getDeclaredFields();
-            if (fields.length == 0) return;
-            StringBuilder sb = new StringBuilder();
-            sb.append("FIELDS [").append(className).append("]:\n");
-            for (Field f : fields) {
-                sb.append("  ").append(f.getType().getSimpleName())
-                  .append(" ").append(f.getName()).append("\n");
-            }
-            Log.i(TAG, sb.toString());
-        } catch (Throwable ignored) {}
-    }
-
-    private void hookNumericMethod(Method method, String className, Class<?> clazz) {
-        Class<?> rt = method.getReturnType();
-        boolean numeric = rt == boolean.class || rt == Boolean.class
-                || rt == long.class || rt == Long.class
-                || rt == int.class || rt == Integer.class;
-        if (!numeric) return;
-
-        XposedBridge.hookMethod(method, new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                Object r = param.getResult();
-                Log.i(TAG, "RET: " + clazz.getSimpleName() + "." + method.getName() + "() -> " + r);
-            }
-        });
     }
 }
