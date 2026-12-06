@@ -12,19 +12,15 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 有诗 PRO 会员解锁 - v6 修复版
+ * 有诗 PRO 会员解锁 - v7 最终数据层探测
  *
- * 修复：在 handleLoadPackage 时类还没加载（360 加固延迟加载），
- * 所以改回监听 ClassLoader.loadClass，等类真正加载后再 hook。
- *
- * 目标：hook MainActivity.d0() / MemberActivity.Y() 等关键方法，
- * 打印返回对象的字段值。
+ * 目标：hook s8.s0 和 s8.r0（x5.b 的内部数据对象），
+ * 打印字段值，找到 vip 到期时间/会员等级等关键数据。
  */
 public class XposedInit implements IXposedHookLoadPackage {
 
     private static final String TAG = "YoushiProbe";
     private static final String TARGET_PKG = "tech.caicheng.youshi";
-    private static final String PKG_PREFIX = "tech.caicheng.youshi";
 
     private static final Set<String> hookedClasses = new HashSet<>();
 
@@ -32,7 +28,7 @@ public class XposedInit implements IXposedHookLoadPackage {
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
 
-        Log.i(TAG, "v6 hooked " + lpparam.packageName);
+        Log.i(TAG, "v7 hooked " + lpparam.packageName);
 
         hookClassLoader(lpparam);
     }
@@ -51,36 +47,89 @@ public class XposedInit implements IXposedHookLoadPackage {
                         Class<?> clazz = (Class<?>) param.getResult();
                         if (clazz == null) return;
 
-                        // 只处理业务类，且没 hook 过
-                        if (!className.startsWith(PKG_PREFIX)) return;
-                        if (hookedClasses.contains(className)) return;
-
-                        tryHookClass(clazz, className);
+                        // hook s8 包下的数据类
+                        if (className.startsWith("s8.")) {
+                            if (!hookedClasses.contains(className)) {
+                                tryHookS8Class(clazz, className);
+                            }
+                        }
                     }
                 }
         );
     }
 
-    private void tryHookClass(Class<?> clazz, String className) {
+    private void tryHookS8Class(Class<?> clazz, String className) {
         hookedClasses.add(className);
 
-        // 只 hook 关键类
-        if (!isKeyClass(className)) return;
+        Log.i(TAG, "=== S8 CLASS: " + className + " ===");
 
-        Log.i(TAG, "=== KEY CLASS LOADED: " + className + " ===");
+        // 打印字段
+        dumpFields(clazz, className);
 
+        // hook 所有方法
         Method[] methods = clazz.getDeclaredMethods();
         for (Method m : methods) {
             try {
                 hookMethod(m, className, clazz);
             } catch (Throwable ignored) {}
         }
+
+        // hook 构造函数，打印实例字段
+        try {
+            java.lang.reflect.Constructor<?>[] ctors = clazz.getDeclaredConstructors();
+            for (java.lang.reflect.Constructor<?> ctor : ctors) {
+                XposedBridge.hookMethod(ctor, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                        Log.i(TAG, "NEW: " + className);
+                        dumpInstanceFields(param.thisObject, className);
+                    }
+                });
+            }
+        } catch (Throwable ignored) {}
     }
 
-    private boolean isKeyClass(String className) {
-        return className.contains("MainActivity") ||
-               className.contains("MemberActivity") ||
-               className.contains("BaseApplication");
+    private void dumpFields(Class<?> clazz, String className) {
+        try {
+            Field[] fields = clazz.getDeclaredFields();
+            if (fields.length == 0) {
+                Log.i(TAG, "  (no fields)");
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("FIELDS [").append(className).append("]:\n");
+            for (Field f : fields) {
+                f.setAccessible(true);
+                sb.append("  ").append(f.getType().getSimpleName())
+                  .append(" ").append(f.getName()).append("\n");
+            }
+            Log.i(TAG, sb.toString());
+        } catch (Throwable t) {
+            Log.e(TAG, "dumpFields failed", t);
+        }
+    }
+
+    private void dumpInstanceFields(Object obj, String className) {
+        if (obj == null) return;
+        try {
+            Class<?> clazz = obj.getClass();
+            Field[] fields = clazz.getDeclaredFields();
+            StringBuilder sb = new StringBuilder();
+            sb.append("INSTANCE FIELDS [").append(className).append("]:\n");
+            for (Field f : fields) {
+                f.setAccessible(true);
+                try {
+                    Object value = f.get(obj);
+                    String valStr = (value == null) ? "null" : value.toString();
+                    if (valStr.length() > 200) valStr = valStr.substring(0, 200) + "...";
+                    sb.append("  ").append(f.getName()).append(" = ").append(valStr).append("\n");
+                } catch (Throwable ignored) {}
+            }
+            Log.i(TAG, sb.toString());
+        } catch (Throwable t) {
+            Log.e(TAG, "dumpInstanceFields failed", t);
+        }
     }
 
     private void hookMethod(Method method, String className, Class<?> clazz) {
@@ -92,52 +141,15 @@ public class XposedInit implements IXposedHookLoadPackage {
                 Object result = param.getResult();
                 Class<?> returnType = method.getReturnType();
 
-                // 打印 boolean 返回
-                if (returnType == boolean.class || returnType == Boolean.class) {
-                    Log.i(TAG, "BOOLEAN: " + clazz.getSimpleName() + "." + methodName + "() -> " + result);
-                }
+                boolean isBoolean = returnType == boolean.class || returnType == Boolean.class;
+                boolean isLong = returnType == long.class || returnType == Long.class;
+                boolean isInt = returnType == int.class || returnType == Integer.class;
 
-                // 打印返回对象字段（针对 d0/c0/i0/Y 等方法）
-                if (result != null && isDataMethod(methodName)) {
-                    String resultClass = result.getClass().getName();
-                    Log.i(TAG, "DATA: " + clazz.getSimpleName() + "." + methodName + "() -> " + resultClass + "@" + Integer.toHexString(result.hashCode()));
-                    dumpObjectFields(result, resultClass);
+                if (isBoolean || isLong || isInt) {
+                    String marker = isBoolean ? " <<< BOOLEAN" : (isLong ? " <<< LONG" : " <<< INT");
+                    Log.i(TAG, "RET: " + clazz.getSimpleName() + "." + methodName + "() -> " + result + marker);
                 }
             }
         });
-    }
-
-    private boolean isDataMethod(String methodName) {
-        return methodName.equals("d0") || methodName.equals("c0") ||
-               methodName.equals("i0") || methodName.equals("Y") ||
-               methodName.equals("a0");
-    }
-
-    private void dumpObjectFields(Object obj, String className) {
-        if (obj == null) return;
-        try {
-            Class<?> clazz = obj.getClass();
-            Field[] fields = clazz.getDeclaredFields();
-            if (fields.length == 0) {
-                Log.i(TAG, "  (no fields in " + className + ")");
-                return;
-            }
-
-            StringBuilder sb = new StringBuilder();
-            sb.append("FIELDS of ").append(className).append(":\n");
-            for (Field f : fields) {
-                f.setAccessible(true);
-                try {
-                    Object value = f.get(obj);
-                    String valStr = (value == null) ? "null" : value.toString();
-                    if (valStr.length() > 150) valStr = valStr.substring(0, 150) + "...";
-                    sb.append("  ").append(f.getType().getSimpleName())
-                      .append(" ").append(f.getName()).append(" = ").append(valStr).append("\n");
-                } catch (Throwable ignored) {}
-            }
-            Log.i(TAG, sb.toString());
-        } catch (Throwable t) {
-            Log.e(TAG, "dumpObjectFields failed", t);
-        }
     }
 }
