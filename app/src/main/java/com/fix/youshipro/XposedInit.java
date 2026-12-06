@@ -4,7 +4,6 @@ import android.util.Log;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 import java.lang.reflect.Field;
@@ -13,12 +12,13 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 有诗 PRO 会员解锁 - v5 直接 hook 返回对象版
+ * 有诗 PRO 会员解锁 - v6 修复版
  *
- * 策略改变：
- * 1. hook MainActivity.d0() / c0() / i0()，打印返回对象的 Class 和字段；
- * 2. hook MemberActivity.Y()，打印返回对象；
- * 3. 对所有返回 boolean false 的方法做记录，但不改（避免误判）。
+ * 修复：在 handleLoadPackage 时类还没加载（360 加固延迟加载），
+ * 所以改回监听 ClassLoader.loadClass，等类真正加载后再 hook。
+ *
+ * 目标：hook MainActivity.d0() / MemberActivity.Y() 等关键方法，
+ * 打印返回对象的字段值。
  */
 public class XposedInit implements IXposedHookLoadPackage {
 
@@ -26,119 +26,91 @@ public class XposedInit implements IXposedHookLoadPackage {
     private static final String TARGET_PKG = "tech.caicheng.youshi";
     private static final String PKG_PREFIX = "tech.caicheng.youshi";
 
-    private static final Set<String> hookedMethods = new HashSet<>();
+    private static final Set<String> hookedClasses = new HashSet<>();
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
 
-        Log.i(TAG, "v5 hooked " + lpparam.packageName);
+        Log.i(TAG, "v6 hooked " + lpparam.packageName);
 
-        // 直接 hook 已知的关键方法
-        hookMainActivityMethods(lpparam);
-        hookMemberActivityMethods(lpparam);
+        hookClassLoader(lpparam);
     }
 
-    private void hookMainActivityMethods(XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            Class<?> mainActivity = lpparam.classLoader.loadClass("tech.caicheng.youshi.ui.main.MainActivity");
-            if (mainActivity == null) return;
-
-            // hook d0() - 返回 x5.b 用户对象
-            hookMethodAndDumpResult(mainActivity, "d0", lpparam);
-
-            // hook c0() - 返回 v9.f0
-            hookMethodAndDumpResult(mainActivity, "c0", lpparam);
-
-            // hook i0() - 返回 q9.e
-            hookMethodAndDumpResult(mainActivity, "i0", lpparam);
-
-            // hook X() - boolean
-            hookBooleanMethod(mainActivity, "X", lpparam);
-
-            // hook a0() - boolean
-            hookBooleanMethod(mainActivity, "a0", lpparam);
-
-            // hook Q() / S() - boolean
-            hookBooleanMethod(mainActivity, "Q", lpparam);
-            hookBooleanMethod(mainActivity, "S", lpparam);
-
-        } catch (Throwable t) {
-            Log.e(TAG, "hookMainActivityMethods failed", t);
-        }
-    }
-
-    private void hookMemberActivityMethods(XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            Class<?> memberActivity = lpparam.classLoader.loadClass("tech.caicheng.youshi.ui.member.MemberActivity");
-            if (memberActivity == null) return;
-
-            // hook Y() - 返回 v9.e0
-            hookMethodAndDumpResult(memberActivity, "Y", lpparam);
-
-            // hook S() - boolean
-            hookBooleanMethod(memberActivity, "S", lpparam);
-
-        } catch (Throwable t) {
-            Log.e(TAG, "hookMemberActivityMethods failed", t);
-        }
-    }
-
-    private void hookMethodAndDumpResult(Class<?> clazz, String methodName, XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            Method[] methods = clazz.getDeclaredMethods();
-            for (Method m : methods) {
-                if (!m.getName().equals(methodName)) continue;
-
-                String key = clazz.getName() + "." + methodName;
-                if (hookedMethods.contains(key)) continue;
-                hookedMethods.add(key);
-
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
+    private void hookClassLoader(XC_LoadPackage.LoadPackageParam lpparam) {
+        XposedBridge.hookAllMethods(
+                ClassLoader.class,
+                "loadClass",
+                new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        Object result = param.getResult();
-                        if (result == null) {
-                            Log.i(TAG, "RESULT: " + clazz.getSimpleName() + "." + methodName + "() -> null");
-                            return;
-                        }
+                        if (param.args == null || param.args.length == 0) return;
+                        String className = (String) param.args[0];
+                        if (className == null) return;
 
-                        Class<?> resultClass = result.getClass();
-                        String resultClassName = resultClass.getName();
-                        Log.i(TAG, "RESULT: " + clazz.getSimpleName() + "." + methodName + "() -> " + resultClassName + "@" + Integer.toHexString(result.hashCode()));
+                        Class<?> clazz = (Class<?>) param.getResult();
+                        if (clazz == null) return;
 
-                        // 打印返回对象的字段
-                        dumpObjectFields(result, resultClassName);
+                        // 只处理业务类，且没 hook 过
+                        if (!className.startsWith(PKG_PREFIX)) return;
+                        if (hookedClasses.contains(className)) return;
+
+                        tryHookClass(clazz, className);
                     }
-                });
-            }
-        } catch (Throwable t) {
-            Log.e(TAG, "hookMethodAndDumpResult failed for " + methodName, t);
+                }
+        );
+    }
+
+    private void tryHookClass(Class<?> clazz, String className) {
+        hookedClasses.add(className);
+
+        // 只 hook 关键类
+        if (!isKeyClass(className)) return;
+
+        Log.i(TAG, "=== KEY CLASS LOADED: " + className + " ===");
+
+        Method[] methods = clazz.getDeclaredMethods();
+        for (Method m : methods) {
+            try {
+                hookMethod(m, className, clazz);
+            } catch (Throwable ignored) {}
         }
     }
 
-    private void hookBooleanMethod(Class<?> clazz, String methodName, XC_LoadPackage.LoadPackageParam lpparam) {
-        try {
-            Method[] methods = clazz.getDeclaredMethods();
-            for (Method m : methods) {
-                if (!m.getName().equals(methodName)) continue;
-                if (m.getReturnType() != boolean.class && m.getReturnType() != Boolean.class) continue;
+    private boolean isKeyClass(String className) {
+        return className.contains("MainActivity") ||
+               className.contains("MemberActivity") ||
+               className.contains("BaseApplication");
+    }
 
-                String key = clazz.getName() + "." + methodName;
-                if (hookedMethods.contains(key)) continue;
-                hookedMethods.add(key);
+    private void hookMethod(Method method, String className, Class<?> clazz) {
+        String methodName = method.getName();
 
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        Object result = param.getResult();
-                        Log.i(TAG, "BOOLEAN: " + clazz.getSimpleName() + "." + methodName + "() -> " + result);
-                    }
-                });
+        XposedBridge.hookMethod(method, new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                Object result = param.getResult();
+                Class<?> returnType = method.getReturnType();
+
+                // 打印 boolean 返回
+                if (returnType == boolean.class || returnType == Boolean.class) {
+                    Log.i(TAG, "BOOLEAN: " + clazz.getSimpleName() + "." + methodName + "() -> " + result);
+                }
+
+                // 打印返回对象字段（针对 d0/c0/i0/Y 等方法）
+                if (result != null && isDataMethod(methodName)) {
+                    String resultClass = result.getClass().getName();
+                    Log.i(TAG, "DATA: " + clazz.getSimpleName() + "." + methodName + "() -> " + resultClass + "@" + Integer.toHexString(result.hashCode()));
+                    dumpObjectFields(result, resultClass);
+                }
             }
-        } catch (Throwable t) {
-            Log.e(TAG, "hookBooleanMethod failed for " + methodName, t);
-        }
+        });
+    }
+
+    private boolean isDataMethod(String methodName) {
+        return methodName.equals("d0") || methodName.equals("c0") ||
+               methodName.equals("i0") || methodName.equals("Y") ||
+               methodName.equals("a0");
     }
 
     private void dumpObjectFields(Object obj, String className) {
