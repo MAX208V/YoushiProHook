@@ -1,154 +1,219 @@
 package com.fix.youshipro;
 
+import android.app.Application;
+import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import android.widget.TextView;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashSet;
 import java.util.Set;
 
-/**
- * 有诗 PRO 会员解锁 - v7 最终数据层探测
- *
- * 目标：hook s8.s0 和 s8.r0（x5.b 的内部数据对象），
- * 打印字段值，找到 vip 到期时间/会员等级等关键数据。
- */
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
 public class XposedInit implements IXposedHookLoadPackage {
 
     private static final String TAG = "YoushiProbe";
     private static final String TARGET_PKG = "tech.caicheng.youshi";
 
     private static final Set<String> hookedClasses = new HashSet<>();
+    private static Context appContext = null;
+    private static boolean prefsDumped = false;
+
+    private static final String[] KEYWORDS = {
+            "\u4f1a\u5458", "\u5f00\u901a", "\u7279\u6743", "\u5230\u671f", "\u7eed\u8d39",
+            "\u89e3\u9501", "PRO", "Pro", "VIP", "Vip", "vip"
+    };
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!lpparam.packageName.equals(TARGET_PKG)) return;
 
-        Log.i(TAG, "v7 hooked " + lpparam.packageName);
+        Log.i(TAG, "v8 hooked " + lpparam.packageName);
 
+        hookTextView();
+        hookApplicationContext();
         hookClassLoader(lpparam);
     }
 
-    private void hookClassLoader(XC_LoadPackage.LoadPackageParam lpparam) {
-        XposedBridge.hookAllMethods(
-                ClassLoader.class,
-                "loadClass",
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        if (param.args == null || param.args.length == 0) return;
-                        String className = (String) param.args[0];
-                        if (className == null) return;
+    private void hookTextView() {
+        try {
+            XposedBridge.hookAllMethods(TextView.class, "setText", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        TextView tv = (TextView) param.thisObject;
+                        CharSequence text = tv.getText();
+                        if (text == null) return;
 
-                        Class<?> clazz = (Class<?>) param.getResult();
-                        if (clazz == null) return;
+                        String s = text.toString();
+                        if (s.length() == 0 || s.length() > 200) return;
 
-                        // hook s8 包下的数据类
-                        if (className.startsWith("s8.")) {
-                            if (!hookedClasses.contains(className)) {
-                                tryHookS8Class(clazz, className);
-                            }
+                        boolean hit = false;
+                        for (String k : KEYWORDS) {
+                            if (s.contains(k)) { hit = true; break; }
                         }
-                    }
+                        if (!hit) return;
+
+                        Log.i(TAG, "TEXT: \"" + s + "\"  (id=" + idName(tv) + ")");
+                        logStack();
+                    } catch (Throwable ignored) {}
                 }
-        );
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "hookTextView failed", t);
+        }
     }
 
-    private void tryHookS8Class(Class<?> clazz, String className) {
-        hookedClasses.add(className);
-
-        Log.i(TAG, "=== S8 CLASS: " + className + " ===");
-
-        // 打印字段
-        dumpFields(clazz, className);
-
-        // hook 所有方法
-        Method[] methods = clazz.getDeclaredMethods();
-        for (Method m : methods) {
-            try {
-                hookMethod(m, className, clazz);
-            } catch (Throwable ignored) {}
-        }
-
-        // hook 构造函数，打印实例字段
+    private String idName(TextView tv) {
         try {
-            java.lang.reflect.Constructor<?>[] ctors = clazz.getDeclaredConstructors();
-            for (java.lang.reflect.Constructor<?> ctor : ctors) {
-                XposedBridge.hookMethod(ctor, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                        Log.i(TAG, "NEW: " + className);
-                        dumpInstanceFields(param.thisObject, className);
-                    }
-                });
-            }
+            int id = tv.getId();
+            if (id == -1) return "none";
+            return tv.getResources().getResourceEntryName(id);
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    private void logStack() {
+        StackTraceElement[] st = new Throwable().getStackTrace();
+        StringBuilder sb = new StringBuilder("  STACK:\n");
+        int count = 0;
+        for (StackTraceElement e : st) {
+            String cn = e.getClassName();
+            if (cn.startsWith("android.") || cn.startsWith("java.") ||
+                cn.startsWith("de.robv.") || cn.startsWith("com.fix.")) continue;
+            sb.append("    at ").append(cn).append(".").append(e.getMethodName())
+              .append("(").append(e.getFileName()).append(":").append(e.getLineNumber()).append(")\n");
+            if (++count >= 12) break;
+        }
+        Log.i(TAG, sb.toString());
+    }
+
+    private void hookApplicationContext() {
+        try {
+            XposedBridge.hookAllMethods(Application.class, "attachBaseContext", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    appContext = (Context) param.thisObject;
+                }
+            });
+            XposedBridge.hookAllMethods(Application.class, "onCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                    if (appContext == null) appContext = (Context) param.thisObject;
+                    scheduleDumpPrefs(500);
+                }
+            });
+        } catch (Throwable t) {
+            Log.e(TAG, "hookApplicationContext failed", t);
+        }
+    }
+
+    private void scheduleDumpPrefs(long delayMs) {
+        try {
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    dumpPrefs();
+                }
+            }, delayMs);
         } catch (Throwable ignored) {}
+    }
+
+    private void dumpPrefs() {
+        if (prefsDumped || appContext == null) return;
+        prefsDumped = true;
+        try {
+            File dir = new File(appContext.getFilesDir().getParentFile(), "shared_prefs");
+            File[] files = dir.listFiles();
+            if (files == null || files.length == 0) {
+                Log.i(TAG, "PREFS: (none)");
+                return;
+            }
+            for (File f : files) {
+                StringBuilder sb = new StringBuilder();
+                sb.append("PREFS FILE: ").append(f.getName()).append("\n");
+                BufferedReader br = null;
+                try {
+                    br = new BufferedReader(new FileReader(f));
+                    String line;
+                    int total = 0;
+                    while ((line = br.readLine()) != null && total < 6000) {
+                        sb.append(line).append("\n");
+                        total += line.length();
+                    }
+                } finally {
+                    if (br != null) br.close();
+                }
+                Log.i(TAG, sb.toString());
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "dumpPrefs failed", t);
+        }
+    }
+
+    private void hookClassLoader(XC_LoadPackage.LoadPackageParam lpparam) {
+        XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) throws Throwable {
+                if (param.args == null || param.args.length == 0) return;
+                String className = (String) param.args[0];
+                if (className == null) return;
+
+                Class<?> clazz = (Class<?>) param.getResult();
+                if (clazz == null) return;
+
+                if (className.contains("MemberActivity")) {
+                    scheduleDumpPrefs(1500);
+                }
+
+                if (className.startsWith("s8.") && !hookedClasses.contains(className)) {
+                    hookedClasses.add(className);
+                    dumpFields(clazz, className);
+                    for (Method m : clazz.getDeclaredMethods()) {
+                        try { hookNumericMethod(m, className, clazz); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        });
     }
 
     private void dumpFields(Class<?> clazz, String className) {
         try {
             Field[] fields = clazz.getDeclaredFields();
-            if (fields.length == 0) {
-                Log.i(TAG, "  (no fields)");
-                return;
-            }
-
+            if (fields.length == 0) return;
             StringBuilder sb = new StringBuilder();
             sb.append("FIELDS [").append(className).append("]:\n");
             for (Field f : fields) {
-                f.setAccessible(true);
                 sb.append("  ").append(f.getType().getSimpleName())
                   .append(" ").append(f.getName()).append("\n");
             }
             Log.i(TAG, sb.toString());
-        } catch (Throwable t) {
-            Log.e(TAG, "dumpFields failed", t);
-        }
+        } catch (Throwable ignored) {}
     }
 
-    private void dumpInstanceFields(Object obj, String className) {
-        if (obj == null) return;
-        try {
-            Class<?> clazz = obj.getClass();
-            Field[] fields = clazz.getDeclaredFields();
-            StringBuilder sb = new StringBuilder();
-            sb.append("INSTANCE FIELDS [").append(className).append("]:\n");
-            for (Field f : fields) {
-                f.setAccessible(true);
-                try {
-                    Object value = f.get(obj);
-                    String valStr = (value == null) ? "null" : value.toString();
-                    if (valStr.length() > 200) valStr = valStr.substring(0, 200) + "...";
-                    sb.append("  ").append(f.getName()).append(" = ").append(valStr).append("\n");
-                } catch (Throwable ignored) {}
-            }
-            Log.i(TAG, sb.toString());
-        } catch (Throwable t) {
-            Log.e(TAG, "dumpInstanceFields failed", t);
-        }
-    }
-
-    private void hookMethod(Method method, String className, Class<?> clazz) {
-        String methodName = method.getName();
+    private void hookNumericMethod(Method method, String className, Class<?> clazz) {
+        Class<?> rt = method.getReturnType();
+        boolean numeric = rt == boolean.class || rt == Boolean.class
+                || rt == long.class || rt == Long.class
+                || rt == int.class || rt == Integer.class;
+        if (!numeric) return;
 
         XposedBridge.hookMethod(method, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                Object result = param.getResult();
-                Class<?> returnType = method.getReturnType();
-
-                boolean isBoolean = returnType == boolean.class || returnType == Boolean.class;
-                boolean isLong = returnType == long.class || returnType == Long.class;
-                boolean isInt = returnType == int.class || returnType == Integer.class;
-
-                if (isBoolean || isLong || isInt) {
-                    String marker = isBoolean ? " <<< BOOLEAN" : (isLong ? " <<< LONG" : " <<< INT");
-                    Log.i(TAG, "RET: " + clazz.getSimpleName() + "." + methodName + "() -> " + result + marker);
-                }
+                Object r = param.getResult();
+                Log.i(TAG, "RET: " + clazz.getSimpleName() + "." + method.getName() + "() -> " + r);
             }
         });
     }
